@@ -15,6 +15,7 @@
 import dataclasses
 import importlib.util
 import logging
+import math
 import os
 from dataclasses import asdict
 from typing import TYPE_CHECKING, Callable, ClassVar, Optional, Union
@@ -822,6 +823,135 @@ def validate_megatron_cfg(cfg: DictConfig) -> DictConfig:
     return cfg
 
 
+def _validate_opd_rollout_offload(
+    cfg: DictConfig, component_placement: HybridComponentPlacement
+) -> None:
+    """Validate OPD model lifecycles when actor and rollout share hardware."""
+    actor_hardware = set(component_placement.get_hardware_ranks("actor"))
+    rollout_hardware = set(component_placement.get_hardware_ranks("rollout"))
+    actor_rollout_collocated = not actor_hardware.isdisjoint(rollout_hardware)
+    assert cfg.rollout.get("enable_offload", False) or not actor_rollout_collocated, (
+        "OPD requires rollout.enable_offload=True when actor and rollout share "
+        "accelerators. A rollout on dedicated accelerators may remain resident "
+        "on device."
+    )
+    actor_cfg = getattr(cfg, "actor", {})
+    teacher_is_resident = actor_cfg.get("opd_teacher_device_resident", False)
+    release_teacher = actor_cfg.get("opd_teacher_release_after_scoring", False)
+    assert not actor_rollout_collocated or not teacher_is_resident or release_teacher, (
+        "OPD requires actor.opd_teacher_release_after_scoring=True when a "
+        "device-resident teacher shares accelerators with rollout workers."
+    )
+    preload_teacher = actor_cfg.get("opd_teacher_preload_during_rollout", False)
+    if preload_teacher:
+        assert actor_cfg.get("enable_offload", False), (
+            "actor.opd_teacher_preload_during_rollout=True requires "
+            "actor.enable_offload=True."
+        )
+        assert not teacher_is_resident, (
+            "A rollout-overlapped OPD teacher preload must use "
+            "actor.opd_teacher_device_resident=False."
+        )
+        assert release_teacher, (
+            "A rollout-overlapped OPD teacher preload requires "
+            "actor.opd_teacher_release_after_scoring=True."
+        )
+    release_rollout = cfg.rollout.get("release_model_after_generate", False)
+    if release_rollout:
+        assert cfg.rollout.get("enable_offload", False), (
+            "rollout.release_model_after_generate=True requires "
+            "rollout.enable_offload=True."
+        )
+        assert cfg.weight_syncer.get("type") == "bucket", (
+            "A rebuilt rollout model requires dense bucket weight sync; a patch "
+            "is relative to the previously released model."
+        )
+    if actor_cfg.get("rollout_state_dict_full_cpu", False):
+        assert cfg.weight_syncer.get("type") == "bucket", (
+            "actor.rollout_state_dict_full_cpu=True requires bucket weight sync."
+        )
+        bucket_device = str(
+            cfg.weight_syncer.get("bucket", {}).get("bucket_device", "")
+        )
+        assert bucket_device == "cpu", (
+            "actor.rollout_state_dict_full_cpu=True requires "
+            "weight_syncer.bucket.bucket_device=cpu."
+        )
+
+    runner_cfg = getattr(cfg, "runner", {})
+    if runner_cfg.get("skip_initial_weight_sync", False):
+        assert cfg.actor.model.model_path == cfg.rollout.model.model_path, (
+            "runner.skip_initial_weight_sync=True requires actor and rollout to "
+            "start from the same model_path."
+        )
+
+
+def _validate_opd_training_batch_size(
+    *,
+    total_num_envs: int,
+    rollout_epoch: int,
+    max_steps_per_rollout_epoch: int,
+    actions_per_chunk: int,
+    global_batch_size: int,
+) -> None:
+    """Validate that one OPD rollout forms complete actor global batches."""
+    assert max_steps_per_rollout_epoch % actions_per_chunk == 0, (
+        "env.train.max_steps_per_rollout_epoch must be divisible by "
+        "actor.model.num_action_chunks."
+    )
+    action_chunk_samples = (
+        total_num_envs
+        * rollout_epoch
+        * (max_steps_per_rollout_epoch // actions_per_chunk)
+    )
+    assert action_chunk_samples % global_batch_size == 0, (
+        f"OPD rollout produces {action_chunk_samples:,} action-chunk samples, "
+        f"which must be divisible by actor.global_batch_size "
+        f"({global_batch_size}). Adjust env.train.total_num_envs, "
+        f"env.train.rollout_epoch, env.train.max_steps_per_rollout_epoch, or "
+        f"actor.global_batch_size."
+    )
+
+
+def _validate_embodied_routing_batch_size(
+    *,
+    total_num_envs: int,
+    env_world_size: int,
+    rollout_world_size: int,
+    pipeline_stage_num: int,
+    mode: str,
+    actor_world_size: int | None = None,
+) -> None:
+    """Validate env batches before distributed routing plans are constructed."""
+    env_sender_world_size = env_world_size * pipeline_stage_num
+    assert total_num_envs % env_sender_world_size == 0, (
+        f"env.{mode}.total_num_envs ({total_num_envs}) must be divisible by "
+        f"env_world_size * rollout.pipeline_stage_num "
+        f"({env_world_size} * {pipeline_stage_num})."
+    )
+
+    per_stage_batch_size = total_num_envs // pipeline_stage_num
+    assert per_stage_batch_size % rollout_world_size == 0, (
+        f"env.{mode}.total_num_envs // rollout.pipeline_stage_num "
+        f"({per_stage_batch_size}) must be divisible by rollout_world_size "
+        f"({rollout_world_size})."
+    )
+
+    if actor_world_size is None:
+        return
+
+    actor_split_num = (
+        math.lcm(actor_world_size, env_sender_world_size) // env_sender_world_size
+    )
+    batch_size_per_env_sender = total_num_envs // env_sender_world_size
+    assert batch_size_per_env_sender % actor_split_num == 0, (
+        f"env.{mode}.total_num_envs // env_world_size // "
+        f"rollout.pipeline_stage_num ({batch_size_per_env_sender}) must be "
+        f"divisible by the env-to-actor split count ({actor_split_num}) for "
+        f"actor_world_size={actor_world_size}."
+    )
+
+
 def validate_embodied_cfg(cfg):
     only_eval = (
         cfg.runner.get("only_eval", False)
@@ -914,6 +1044,67 @@ def validate_embodied_cfg(cfg):
             "when runner.use_training_pipeline is True."
         )
 
+    # OPD is a post-rollout teacher-scoring path implemented by the FSDP actor
+    # and Hugging Face rollout workers. Validate the complete contract here so
+    # unsupported combinations fail before Ray workers are started.
+    if (
+        algorithm_cfg.get("adv_type") == "opd"
+        or algorithm_cfg.get("loss_type") == "opd"
+    ):
+        assert algorithm_cfg.get("adv_type") == "opd", (
+            "OPD requires algorithm.adv_type='opd'."
+        )
+        assert algorithm_cfg.get("loss_type") == "opd", (
+            "OPD requires algorithm.loss_type='opd'."
+        )
+        assert algorithm_cfg.get("logprob_type") == "token_level", (
+            "OPD requires algorithm.logprob_type='token_level'."
+        )
+        assert not algorithm_cfg.get("normalize_advantages", True), (
+            "OPD requires algorithm.normalize_advantages=False."
+        )
+        if not only_eval:
+            assert model_type in {
+                SupportedModel.OPENVLA,
+                SupportedModel.OPENVLA_OFT,
+            }, "OPD currently supports OpenVLA and OpenVLA-OFT actor models."
+            assert cfg.actor.training_backend == "fsdp", (
+                "OPD teacher scoring currently requires actor.training_backend='fsdp'."
+            )
+            teacher_micro_batch_size = cfg.actor.get(
+                "opd_teacher_micro_batch_size", cfg.actor.micro_batch_size
+            )
+            assert teacher_micro_batch_size > 0, (
+                "actor.opd_teacher_micro_batch_size must be greater than zero."
+            )
+            assert cfg.actor.get("opd_teacher_load_concurrency", 1) > 0, (
+                "actor.opd_teacher_load_concurrency must be greater than zero."
+            )
+            assert cfg.rollout.get("generation_backend") == "huggingface", (
+                "OPD requires rollout.generation_backend='huggingface'."
+            )
+            _validate_opd_rollout_offload(
+                cfg,
+                HybridComponentPlacement(cfg, Cluster()),
+            )
+            assert cfg.rollout.get("expert_model", None) is not None, (
+                "OPD requires rollout.expert_model as the frozen teacher config."
+            )
+            teacher_cfg = cfg.rollout.expert_model
+            assert teacher_cfg.get("model_path", None), (
+                "OPD requires rollout.expert_model.model_path."
+            )
+            assert cfg.actor.model.get("unnorm_key", None) == teacher_cfg.get(
+                "unnorm_key", None
+            ), "OPD requires the student and teacher to use the same unnorm_key."
+            _validate_opd_training_batch_size(
+                total_num_envs=cfg.env.train.total_num_envs,
+                rollout_epoch=cfg.env.train.rollout_epoch,
+                max_steps_per_rollout_epoch=(cfg.env.train.max_steps_per_rollout_epoch),
+                actions_per_chunk=cfg.actor.model.num_action_chunks,
+                global_batch_size=cfg.actor.global_batch_size,
+            )
+
     # NOTE: Currently we only support actor_critic as PPO algorithm loss, and only support value_head as critic model.
     # This will be updated in the future to support more algorithms and critic models.
     # Check that actor_critic loss requires value_head (training only; eval does not need critic)
@@ -932,6 +1123,7 @@ def validate_embodied_cfg(cfg):
     component_placement = HybridComponentPlacement(cfg, Cluster())
     stage_num = cfg.rollout.pipeline_stage_num
     env_world_size = component_placement.get_world_size("env")
+    rollout_world_size = component_placement.get_world_size("rollout")
 
     use_reward_model = cfg.get("reward", {}).get("use_reward_model", False)
     standalone_realworld = cfg.get("reward", {}).get("standalone_realworld", False)
@@ -983,6 +1175,13 @@ def validate_embodied_cfg(cfg):
         assert cfg.env.eval.total_num_envs % env_world_size % stage_num == 0, (
             "Total number of parallel environments for evaluation must be divisible by the number of environment processes and the number of pipeline stages"
         )
+        _validate_embodied_routing_batch_size(
+            total_num_envs=cfg.env.eval.total_num_envs,
+            env_world_size=env_world_size,
+            rollout_world_size=rollout_world_size,
+            pipeline_stage_num=stage_num,
+            mode="eval",
+        )
         assert cfg.env.eval.total_num_envs // env_world_size // stage_num > 0, (
             "env.eval.total_num_envs // env_world_size // rollout.pipeline_stage_num must be greater than 0"
         )
@@ -1010,6 +1209,14 @@ def validate_embodied_cfg(cfg):
         )
         assert cfg.env.train.total_num_envs % env_world_size % stage_num == 0, (
             "Total number of parallel environments for training must be divisible by the number of environment processes and the number of pipeline stages"
+        )
+        _validate_embodied_routing_batch_size(
+            total_num_envs=cfg.env.train.total_num_envs,
+            env_world_size=env_world_size,
+            rollout_world_size=rollout_world_size,
+            pipeline_stage_num=stage_num,
+            mode="train",
+            actor_world_size=component_placement.get_world_size("actor"),
         )
         assert cfg.env.train.total_num_envs // env_world_size // stage_num > 0, (
             "env.train.total_num_envs // env_world_size // rollout.pipeline_stage_num must be greater than 0"

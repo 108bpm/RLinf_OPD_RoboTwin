@@ -58,6 +58,9 @@ EXTRA_OVERRIDES=""
 [ -n "${STEPS:-}" ]      && [ "$STEPS"      != "-2" ] && EXTRA_OVERRIDES+=" runner.max_steps=${STEPS}"
 [ -n "${SAVE_INTER:-}" ] && [ "$SAVE_INTER" != "-2" ] && EXTRA_OVERRIDES+=" runner.save_interval=${SAVE_INTER}"
 [ -n "${NODES:-}" ]      && [ "$NODES"      != "-2" ] && EXTRA_OVERRIDES+=" cluster.num_nodes=${NODES}"
+# Forward additional Hydra overrides for targeted smoke/performance runs.
+# Values are intentionally space-separated key=value pairs.
+[ -n "${RLINF_EXTRA_OVERRIDES:-}" ] && EXTRA_OVERRIDES+=" ${RLINF_EXTRA_OVERRIDES}"
 
 CMD="python ${SRC_FILE} --config-path ${EMBODIED_PATH}/config/ --config-name ${CONFIG_NAME} runner.logger.log_path=${LOG_DIR}${EXTRA_OVERRIDES}"
 echo ${CMD} > ${MEGA_LOG_FILE}

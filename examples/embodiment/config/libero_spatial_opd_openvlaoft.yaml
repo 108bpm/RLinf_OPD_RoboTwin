@@ -5,6 +5,7 @@ defaults:
   - hybrid_engines/fsdp@actor.fsdp_config
   - weight_syncer/patch_syncer@weight_syncer
   - override hydra/job_logging: stdout
+  - _self_
 
 hydra:
   run:
@@ -16,7 +17,9 @@ hydra:
 cluster:
   num_nodes: 1
   component_placement:
-    actor,env,rollout: all
+    actor: ${oc.env:RLINF_OPD_ACTOR_ACCELERATORS,${oc.env:RLINF_OPD_ACCELERATORS,all}}
+    env: ${oc.env:RLINF_OPD_ENV_ACCELERATORS,${oc.env:RLINF_OPD_ROLLOUT_ACCELERATORS,${oc.env:RLINF_OPD_ACCELERATORS,all}}}
+    rollout: ${oc.env:RLINF_OPD_ROLLOUT_ACCELERATORS,${oc.env:RLINF_OPD_ACCELERATORS,all}}
 
 weight_syncer:
   patch:
@@ -111,11 +114,11 @@ rollout:
   pipeline_stage_num: 1
 
   model:
-    model_path: "/path/to/RLinf-OpenVLAOFT-LIBERO-130-Base-Lora"
+    model_path: "${oc.env:RLINF_OPD_MODEL_DIR,./model}/RLinf-OpenVLAOFT-LIBERO-130-Base-Lora"
     precision: ${actor.model.precision}
 
   expert_model:
-    model_path: "/path/to/RLinf-OpenVLAOFT-LIBERO-130"
+    model_path: "${oc.env:RLINF_OPD_MODEL_DIR,./model}/RLinf-OpenVLAOFT-LIBERO-130"
     precision: ${actor.model.precision}
     unnorm_key: libero_130_no_noops_trajall
 
@@ -123,13 +126,13 @@ actor:
   group_name: "ActorGroup"
   training_backend: "fsdp"
   micro_batch_size: 32
-  global_batch_size: 4096
+  global_batch_size: 5120
   seed: 1234
   enable_offload: True
 
   # Override the default values in model/openvla_oft
   model:
-    model_path: "/path/to/RLinf-OpenVLAOFT-LIBERO-130-Base-Lora"
+    model_path: "${oc.env:RLINF_OPD_MODEL_DIR,./model}/RLinf-OpenVLAOFT-LIBERO-130-Base-Lora"
     model_type: "openvla_oft"
 
     unnorm_key: libero_130_no_noops_trajall

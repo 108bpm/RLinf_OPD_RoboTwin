@@ -24,6 +24,7 @@ import numpy as np
 import torch
 from omegaconf.omegaconf import OmegaConf
 
+from rlinf.envs.libero.lifecycle import should_reconfigure_on_reset
 from rlinf.envs.libero.utils import (
     build_interleaved_eval_reset_state_ids,
     distribute_reset_state_ids_round_robin,
@@ -651,23 +652,28 @@ class LiberoEnv(gym.Env):
         task_ids, trial_ids = self._get_task_and_trial_ids_from_reset_state_ids(
             reset_state_ids
         )
-        for j, env_id in enumerate(env_idx):
-            task_changed = self.task_ids[env_id] != task_ids[j]
-            self.task_ids[env_id] = task_ids[j]
-            self.trial_ids[env_id] = trial_ids[j]
-            if task_changed or not self.is_eval:
-                reconfig_env_idx.append(env_id)
-        if reconfig_env_idx:
-            env_fn_params = self.get_env_fn_params(reconfig_env_idx)
-            self.env.reconfigure_env_fns(env_fn_params, reconfig_env_idx)
-        self.env.seed(self.seed * len(env_idx))
-        self.env.reset(id=env_idx)
         variant = os.environ.get(
             "LIBERO_TYPE",
             self.cfg.get("libero_variant", "standard")
             if hasattr(self.cfg, "get")
             else "standard",
         )
+        for j, env_id in enumerate(env_idx):
+            task_changed = self.task_ids[env_id] != task_ids[j]
+            self.task_ids[env_id] = task_ids[j]
+            self.trial_ids[env_id] = trial_ids[j]
+            if should_reconfigure_on_reset(
+                task_changed=task_changed,
+                is_eval=self.is_eval,
+                reuse_env_on_reset=self.cfg.get("reuse_env_on_reset", False),
+                variant=variant,
+            ):
+                reconfig_env_idx.append(env_id)
+        if reconfig_env_idx:
+            env_fn_params = self.get_env_fn_params(reconfig_env_idx)
+            self.env.reconfigure_env_fns(env_fn_params, reconfig_env_idx)
+        self.env.seed(self.seed * len(env_idx))
+        self.env.reset(id=env_idx)
         if variant != "plus":
             init_state = self._get_reset_states(env_idx=env_idx)
             self.env.set_init_state(init_state=init_state, id=env_idx)

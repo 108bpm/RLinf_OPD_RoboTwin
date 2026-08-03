@@ -74,6 +74,10 @@ class EmbodiedRunner:
         self.overlap_env_bootstrap = bool(
             self.cfg.runner.get("overlap_env_bootstrap", False)
         )
+        self.preload_opd_teacher = bool(
+            self.cfg.algorithm.adv_type == "opd"
+            and self.cfg.actor.get("opd_teacher_preload_during_rollout", False)
+        )
 
         # Step-gated profiling: ``cluster.profiling.steps`` lists the global step
         profiling_raw = self.cfg.cluster.get("profiling", None)
@@ -189,6 +193,17 @@ class EmbodiedRunner:
         actor_handle: Handle = self.actor.sync_model_to_rollout()
         actor_handle.wait()
         rollout_handle.wait()
+
+    def _should_sync_rollout_weights(self, step: int) -> bool:
+        if step % self.weight_sync_interval != 0:
+            return False
+        skip_fresh_initial_sync = (
+            step == 0
+            and self.cfg.runner.get("skip_initial_weight_sync", False)
+            and self.cfg.runner.get("resume_dir", None) is None
+            and self.cfg.runner.get("ckpt_path", None) is None
+        )
+        return not skip_fresh_initial_sync
 
     def evaluate(self):
         env_handle: Handle = self.env.evaluate(
@@ -496,7 +511,7 @@ class EmbodiedRunner:
 
             with self.timer("step", trace_args={"step_idx": _step}):
                 with self.timer("sync_weights"):
-                    if _step % self.weight_sync_interval == 0:
+                    if self._should_sync_rollout_weights(_step):
                         self.update_rollout_weights()
                 with self.timer("generate_rollouts"):
                     env_handle: Handle = self.env.interact(
@@ -505,6 +520,13 @@ class EmbodiedRunner:
                         reward_channel=self.reward_channel,
                         actor_channel=self.actor_channel,
                     )
+                    teacher_preload_handle: Handle | None = None
+                    if self.preload_opd_teacher:
+                        # Rebuilt rollout replicas initially live on CPU. Move and
+                        # trim them before loading CPU teachers so the two
+                        # seven-replica host-memory peaks never overlap.
+                        self.rollout.prepare_for_generate().wait()
+                        teacher_preload_handle = self.actor.preload_opd_teacher_model()
                     rollout_handle: Handle = self.rollout.generate(
                         input_channel=self.rollout_channel,
                         output_channel=self.env_channel,
@@ -521,6 +543,16 @@ class EmbodiedRunner:
                     rollout_handle.wait()
                     if self.reward is not None:
                         reward_handle.wait()
+                    if teacher_preload_handle is not None:
+                        teacher_preload_handle.wait()
+
+                env_bootstrap_handle: Handle | None = None
+                if self.overlap_env_bootstrap and _step + 1 < self.max_steps:
+                    # The current env interaction is complete, so reset the envs for
+                    # the next step while OPD teacher scoring and actor training run.
+                    env_bootstrap_handle = self.env.prefetch_train_bootstrap(
+                        rollout_channel=self.rollout_channel
+                    )
 
                 # compute advantages and returns.
                 with self.timer("cal_adv_and_returns"):
@@ -531,12 +563,6 @@ class EmbodiedRunner:
                 # actor training.
                 with self.timer("actor_training"):
                     actor_training_handle: Handle = self.actor.run_training()
-                    env_bootstrap_handle: Handle | None = None
-                    if self.overlap_env_bootstrap and _step + 1 < self.max_steps:
-                        env_bootstrap_handle = self.env.prefetch_train_bootstrap(
-                            rollout_channel=self.rollout_channel
-                        )
-
                     actor_training_metrics = actor_training_handle.wait()
                     if env_bootstrap_handle is not None:
                         env_bootstrap_handle.wait()
@@ -580,7 +606,7 @@ class EmbodiedRunner:
 
             with self.timer("step", trace_args={"step_idx": _step}):
                 with self.timer("sync_weights"):
-                    if _step % self.weight_sync_interval == 0:
+                    if self._should_sync_rollout_weights(_step):
                         self.update_rollout_weights()
                 env_handle: Handle = self.env.interact(
                     input_channel=self.env_channel,

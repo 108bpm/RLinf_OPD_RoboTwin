@@ -14,6 +14,7 @@
 
 import sys
 import unittest
+from contextlib import nullcontext
 from unittest.mock import MagicMock
 
 import torch
@@ -31,6 +32,7 @@ if "gymnasium" not in sys.modules:
 if "rlinf.envs.wrappers" not in sys.modules:
     sys.modules["rlinf.envs.wrappers"] = MagicMock()
 
+from rlinf.runners.embodied_runner import EmbodiedRunner  # noqa: E402
 from rlinf.scheduler.hardware.accelerators.accelerator import AcceleratorType
 from rlinf.workers.env.env_worker import EnvWorker  # noqa: E402
 
@@ -225,6 +227,39 @@ class TestOverlapEnvBootstrap(unittest.TestCase):
             torch.equal(env_metrics["episode_len"][1], torch.tensor([7, 8]))
         )
 
+    def test_fresh_run_can_skip_redundant_initial_weight_sync(self):
+        """Identical fresh actor and rollout checkpoints do not need a first sync."""
+        runner = object.__new__(EmbodiedRunner)
+        runner.weight_sync_interval = 1
+        runner.cfg = OmegaConf.create(
+            {
+                "runner": {
+                    "skip_initial_weight_sync": True,
+                    "resume_dir": None,
+                    "ckpt_path": None,
+                }
+            }
+        )
+
+        self.assertFalse(runner._should_sync_rollout_weights(0))
+        self.assertTrue(runner._should_sync_rollout_weights(1))
+
+    def test_resume_never_skips_initial_weight_sync(self):
+        """A resumed actor must always refresh the rollout replica."""
+        runner = object.__new__(EmbodiedRunner)
+        runner.weight_sync_interval = 1
+        runner.cfg = OmegaConf.create(
+            {
+                "runner": {
+                    "skip_initial_weight_sync": True,
+                    "resume_dir": "/tmp/global_step_1",
+                    "ckpt_path": None,
+                }
+            }
+        )
+
+        self.assertTrue(runner._should_sync_rollout_weights(0))
+
     def test_interact_records_metrics_only_on_final_chunk_when_not_auto_reset(self):
         """Non-auto-reset training should record episode metrics only once per rollout epoch."""
         self.worker.cfg.env.train.auto_reset = False
@@ -284,6 +319,136 @@ class TestOverlapEnvBootstrap(unittest.TestCase):
             loop.close()
 
         self.assertEqual(self.worker.record_env_metrics.call_count, 1)
+
+
+class TestOverlapEnvBootstrapRunner(unittest.TestCase):
+    def test_prefetch_starts_before_advantage_computation(self):
+        """Reset the next env batch while OPD teacher scoring is running."""
+        events = []
+
+        def handle(result=None):
+            mocked_handle = MagicMock()
+            mocked_handle.wait.return_value = {} if result is None else result
+            return mocked_handle
+
+        runner = object.__new__(EmbodiedRunner)
+        runner.cfg = OmegaConf.create({"runner": {}})
+        runner.max_steps = 2
+        runner.global_step = 0
+        runner.weight_sync_interval = 1
+        runner.overlap_env_bootstrap = True
+        runner.preload_opd_teacher = False
+        runner.reward = None
+        runner.reward_channel = None
+        runner.env_channel = MagicMock()
+        runner.rollout_channel = MagicMock()
+        runner.actor_channel = MagicMock()
+        runner.timer = lambda *args, **kwargs: nullcontext()
+        runner._should_profile_step = MagicMock(return_value=False)
+        runner.update_rollout_weights = MagicMock()
+        runner._maybe_eval_and_checkpoint = MagicMock(return_value={})
+        runner._log_step_metrics = MagicMock()
+        runner._finish_run = MagicMock()
+
+        runner.env = MagicMock()
+        runner.env.interact.return_value = handle()
+
+        def prefetch(*args, **kwargs):
+            events.append("prefetch")
+            return handle()
+
+        runner.env.prefetch_train_bootstrap.side_effect = prefetch
+
+        runner.rollout = MagicMock()
+        runner.rollout.generate.return_value = handle()
+
+        runner.actor = MagicMock()
+        runner.actor.recv_rollout_trajectories.return_value = handle()
+
+        def compute_advantages():
+            events.append("compute_advantages")
+            return handle()
+
+        runner.actor.compute_advantages_and_returns.side_effect = compute_advantages
+        runner.actor.run_training.return_value = handle()
+
+        runner.run()
+
+        self.assertEqual(
+            events[:2],
+            ["prefetch", "compute_advantages"],
+        )
+        runner.env.prefetch_train_bootstrap.assert_called_once()
+
+    def test_rollout_moves_to_device_before_teacher_preload(self):
+        """Release rollout CPU pages before loading teachers during rollout."""
+        events = []
+
+        def handle(result=None, wait_event=None):
+            mocked_handle = MagicMock()
+
+            def wait():
+                if wait_event is not None:
+                    events.append(wait_event)
+                return {} if result is None else result
+
+            mocked_handle.wait.side_effect = wait
+            return mocked_handle
+
+        runner = object.__new__(EmbodiedRunner)
+        runner.cfg = OmegaConf.create({"runner": {}})
+        runner.max_steps = 1
+        runner.global_step = 0
+        runner.weight_sync_interval = 1
+        runner.overlap_env_bootstrap = False
+        runner.preload_opd_teacher = True
+        runner.reward = None
+        runner.reward_channel = None
+        runner.env_channel = MagicMock()
+        runner.rollout_channel = MagicMock()
+        runner.actor_channel = MagicMock()
+        runner.timer = lambda *args, **kwargs: nullcontext()
+        runner._should_profile_step = MagicMock(return_value=False)
+        runner.update_rollout_weights = MagicMock()
+        runner._maybe_eval_and_checkpoint = MagicMock(return_value={})
+        runner._log_step_metrics = MagicMock()
+        runner._finish_run = MagicMock()
+
+        runner.env = MagicMock()
+        runner.env.interact.return_value = handle()
+        runner.rollout = MagicMock()
+
+        def prepare_rollout():
+            events.append("prepare_rollout")
+            return handle(wait_event="prepare_rollout_wait")
+
+        runner.rollout.prepare_for_generate.side_effect = prepare_rollout
+        runner.rollout.generate.return_value = handle(wait_event="rollout_wait")
+        runner.actor = MagicMock()
+
+        def preload_teacher():
+            events.append("preload_teacher")
+            return handle(wait_event="teacher_wait")
+
+        runner.actor.preload_opd_teacher_model.side_effect = preload_teacher
+        runner.actor.recv_rollout_trajectories.return_value = handle()
+
+        def compute_advantages():
+            events.append("compute_advantages")
+            return handle()
+
+        runner.actor.compute_advantages_and_returns.side_effect = compute_advantages
+        runner.actor.run_training.return_value = handle()
+
+        runner.run()
+
+        self.assertLess(
+            events.index("prepare_rollout_wait"), events.index("preload_teacher")
+        )
+        self.assertLess(events.index("preload_teacher"), events.index("rollout_wait"))
+        self.assertLess(
+            events.index("teacher_wait"), events.index("compute_advantages")
+        )
 
 
 if __name__ == "__main__":

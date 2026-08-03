@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for NvidiaGPUManager profiling methods in nvidia_gpu.py."""
+"""Tests for NvidiaGPUManager in nvidia_gpu.py."""
 
 from __future__ import annotations
 
@@ -60,6 +60,22 @@ class TestStartStop:
         with patch("torch.cuda.profiler.stop") as mock_stop:
             NvidiaGPUManager.stop_profiling()
         mock_stop.assert_not_called()
+
+
+class TestAcceleratorEnvironment:
+    """NVIDIA worker environment variables preserve node-local device IDs."""
+
+    @pytest.mark.parametrize("visible_accelerators", [["1"], ["3", "5"]])
+    def test_mujoco_egl_uses_first_visible_device(self, visible_accelerators):
+        env_vars = NvidiaGPUManager.get_accelerator_env_var(visible_accelerators)
+
+        assert env_vars["CUDA_VISIBLE_DEVICES"] == ",".join(visible_accelerators)
+        assert env_vars["MUJOCO_EGL_DEVICE_ID"] == visible_accelerators[0]
+
+    def test_mujoco_egl_is_unset_without_visible_accelerators(self):
+        env_vars = NvidiaGPUManager.get_accelerator_env_var([])
+
+        assert "MUJOCO_EGL_DEVICE_ID" not in env_vars
 
 
 class TestProfilingRangeSync:

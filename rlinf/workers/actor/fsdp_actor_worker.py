@@ -18,7 +18,7 @@ from typing import Optional
 
 import numpy as np
 import torch
-from omegaconf import DictConfig, OmegaConf
+from omegaconf import DictConfig, OmegaConf, open_dict
 from torch import nn
 from torch.distributed.tensor import DTensor
 from torch.multiprocessing.reductions import reduce_tensor
@@ -85,6 +85,7 @@ from rlinf.utils.utils import (
     masked_mean,
     reshape_entropy,
     retrieve_model_state_dict_in_cpu,
+    trim_host_memory,
 )
 from rlinf.workers.rollout.utils import RankMapper
 
@@ -1138,6 +1139,14 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         return model
 
     def get_rollout_state_dict(self) -> dict:
+        if self.cfg.actor.get("rollout_state_dict_full_cpu", False):
+            # PyTorch returns a full CPU state dict only on rank 0 when both
+            # options are enabled. Other ranks participate in the FSDP gather
+            # without retaining or rebucketing a redundant full copy.
+            return self.get_model_state_dict(
+                cpu_offload=True,
+                full_state_dict=True,
+            )
         return self.get_model_state_dict(cpu_offload=False, full_state_dict=False)
 
     @Worker.timer("actor/sync_model_to_rollout")
@@ -1187,7 +1196,16 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             if hasattr(self, "get_rollout_sync_version")
             else self.version
         )
-        await self.weight_syncer.sync(state_dict, send_func, version=version)
+        rank0_only_state_dict = self.cfg.actor.get("rollout_state_dict_full_cpu", False)
+        if self._is_weight_sender or not rank0_only_state_dict:
+            await self.weight_syncer.sync(state_dict, send_func, version=version)
+
+        # A full CPU state dict is about one additional model replica on rank 0.
+        # Release it before offloading FSDP parameters or preloading OPD teachers;
+        # otherwise glibc can retain the pages across steps and eventually push
+        # long-running collocated jobs over Ray's host-memory kill threshold.
+        del state_dict
+        trim_host_memory()
 
         if self.enable_offload:
             assert not self.is_weight_offloaded, (
@@ -1354,19 +1372,31 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         time_dim, batch_dim = prev_logprobs.shape[:2]
         flat_batch_size = time_dim * batch_dim
 
-        assert self.enable_offload and self.is_weight_offloaded, (
-            "OPD teacher logprob computation expects actor weights to be "
-            "offloaded before moving the teacher model to GPU."
-        )
+        if self.enable_offload:
+            assert self.is_weight_offloaded, (
+                "OPD teacher logprob computation expects actor weights to be "
+                "offloaded when actor.enable_offload=True."
+            )
         teacher_model = self._get_opd_teacher_model()
+        keep_teacher_on_device = self.cfg.actor.get(
+            "opd_teacher_device_resident", False
+        )
+        release_teacher_after_scoring = self.cfg.actor.get(
+            "opd_teacher_release_after_scoring", False
+        )
+        # A rollout-overlapped preload deliberately leaves the teacher on CPU.
+        # ``to`` is a no-op for the legacy device-resident path.
         teacher_model.to(self.device)
 
         flat_forward_inputs = flatten_nested_tensor_time_batch(
             self.rollout_batch["forward_inputs"], ("forward_inputs",)
         )
+        teacher_micro_batch_size = self.cfg.actor.get(
+            "opd_teacher_micro_batch_size", self.cfg.actor.micro_batch_size
+        )
         num_chunks = (
-            flat_batch_size + self.cfg.actor.micro_batch_size - 1
-        ) // self.cfg.actor.micro_batch_size
+            flat_batch_size + teacher_micro_batch_size - 1
+        ) // teacher_micro_batch_size
         teacher_logprobs = []
         kwargs = {
             "temperature": self.cfg.rollout.sampling_params.temperature_train,
@@ -1396,24 +1426,83 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             time_dim, batch_dim, *teacher_logprobs.shape[1:]
         )
 
-        teacher_model.to("cpu")
-        clear_memory()
-
-    def _get_opd_teacher_model(self):
-        if self._opd_teacher_model is None:
-            teacher_model_config = build_expert_model_config(
-                self.cfg, self.cfg.actor.model
-            )
-            teacher_model = get_model(teacher_model_config)
-            if self.cfg.runner.get("expert_ckpt_path", None):
-                teacher_model_dict = torch.load(
-                    self.cfg.runner.expert_ckpt_path, map_location="cpu"
-                )
-                teacher_model.load_state_dict(teacher_model_dict)
-            teacher_model.eval()
-            teacher_model.requires_grad_(False)
+        if release_teacher_after_scoring:
+            # Collocated OPD runs need the accelerator for rollout and actor phases,
+            # while retaining one CPU teacher per actor rank can exhaust host RAM.
+            # Drop both references and trim glibc arenas before the next phase.
+            self._opd_teacher_model = None
+            teacher_model = None
+            clear_memory()
+            trim_host_memory()
+        elif not keep_teacher_on_device:
             teacher_model.to("cpu")
-            self._opd_teacher_model = teacher_model
+            clear_memory()
+        else:
+            clear_memory()
+
+    @Worker.timer("actor/preload_opd_teacher")
+    def preload_opd_teacher_model(self) -> None:
+        """Load an OPD teacher on CPU while rollout uses the accelerators."""
+        assert self.cfg.algorithm.adv_type == "opd", (
+            "Teacher preloading is only valid for OPD."
+        )
+        if self._opd_teacher_model is None:
+            self._get_opd_teacher_model(keep_teacher_on_device=False)
+
+    def _get_opd_teacher_model(self, keep_teacher_on_device: bool | None = None):
+        if self._opd_teacher_model is None:
+            if keep_teacher_on_device is None:
+                keep_teacher_on_device = self.cfg.actor.get(
+                    "opd_teacher_device_resident", False
+                )
+            load_concurrency = int(
+                self.cfg.actor.get(
+                    "opd_teacher_load_concurrency", self._actor_world_size
+                )
+            )
+
+            def load_teacher_model():
+                teacher_model_config = build_expert_model_config(
+                    self.cfg, self.cfg.actor.model
+                )
+                with open_dict(teacher_model_config):
+                    # A rollout-overlapped preload must construct the teacher on
+                    # CPU directly. Loading it on the actor GPU first wastes one
+                    # full PCIe transfer and retains ~15 GiB of CUDA allocator
+                    # cache while rollout is using the same accelerator.
+                    teacher_model_config.load_to_device = keep_teacher_on_device
+                teacher_model = get_model(teacher_model_config)
+                if self.cfg.runner.get("expert_ckpt_path", None):
+                    teacher_model_dict = torch.load(
+                        self.cfg.runner.expert_ckpt_path, map_location="cpu"
+                    )
+                    teacher_model.load_state_dict(teacher_model_dict)
+                teacher_model.eval()
+                teacher_model.requires_grad_(False)
+                if keep_teacher_on_device:
+                    teacher_model.to(self.device)
+                    # ``from_pretrained`` materializes CPU tensors first. Return
+                    # those now-unused allocator pages before the next rank wave
+                    # loads another teacher.
+                    trim_host_memory()
+                    self.log_info(
+                        "Keeping the OPD teacher model resident on the actor device."
+                    )
+                else:
+                    teacher_model.to("cpu")
+                    # ``from_pretrained`` can leave temporary shard-loading
+                    # allocations in glibc arenas. Each OPD actor keeps its CPU
+                    # teacher, but those temporary pages are no longer needed.
+                    trim_host_memory()
+                return teacher_model
+
+            if load_concurrency < self._actor_world_size:
+                for first_rank in range(0, self._actor_world_size, load_concurrency):
+                    if first_rank <= self._rank < first_rank + load_concurrency:
+                        self._opd_teacher_model = load_teacher_model()
+                    torch.distributed.barrier()
+            else:
+                self._opd_teacher_model = load_teacher_model()
         return self._opd_teacher_model
 
     def _build_sft_data_loader(self):
@@ -1596,6 +1685,12 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             mean_metric_dict[CRITIC_EXPLAINED_VARIANCE_KEY] = (
                 compute_critic_explained_variance_from_stats(reduced_stats).item()
             )
+
+        # The next runner step synchronizes and reconstructs full model replicas
+        # before receiving a new trajectory batch. Keeping the previous OPD batch
+        # here needlessly overlaps image/action buffers with those model peaks.
+        self.rollout_batch = None
+        trim_host_memory()
 
         return mean_metric_dict
 

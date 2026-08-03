@@ -37,6 +37,7 @@ from rlinf.models import get_model
 from rlinf.models.embodiment.base_policy import BasePolicy
 from rlinf.scheduler import Channel, Cluster, Worker, split_channel_message
 from rlinf.utils.placement import HybridComponentPlacement
+from rlinf.utils.utils import clear_memory, trim_host_memory
 
 
 class MultiStepRolloutWorker(Worker):
@@ -58,6 +59,9 @@ class MultiStepRolloutWorker(Worker):
 
         self.num_pipeline_stages = cfg.rollout.pipeline_stage_num
         self.enable_offload = self.cfg.rollout.get("enable_offload", False)
+        self.release_model_after_generate = self.cfg.rollout.get(
+            "release_model_after_generate", False
+        )
 
         self.placement = HybridComponentPlacement(cfg, Cluster())
 
@@ -138,17 +142,39 @@ class MultiStepRolloutWorker(Worker):
             }
         self.rollout_queue_size = self.cfg.rollout.get("rollout_queue_size", 0)
 
-    def init_worker(self):
+    def _build_rollout_model(self) -> None:
         rollout_model_config = copy.deepcopy(self.model_cfg)
         with open_dict(rollout_model_config):
             rollout_model_config.precision = self.cfg.rollout.model.precision
             rollout_model_config.model_path = self.cfg.rollout.model.model_path
+            if self.release_model_after_generate:
+                # Rebuilt models receive weights on CPU before the rollout phase.
+                # Avoid materializing an unnecessary full-device copy here.
+                rollout_model_config.load_to_device = False
 
-        self.hf_model: BasePolicy = get_model(rollout_model_config)
+        self.hf_model = get_model(rollout_model_config)
+        self._rollout_model_on_device = bool(
+            rollout_model_config.get("load_to_device", True)
+        )
 
         if self.cfg.runner.get("ckpt_path", None):
             model_dict = torch.load(self.cfg.runner.ckpt_path)
             self.hf_model.load_state_dict(model_dict)
+
+        self.hf_model.eval()
+        if self.cfg.rollout.get("enable_torch_compile", False):
+            mode = self.cfg.rollout.get(
+                "torch_compile_mode", "max-autotune-no-cudagraphs"
+            )
+            self.hf_model.enable_torch_compile(mode=mode)
+
+    def _ensure_rollout_model(self) -> None:
+        if self.hf_model is None:
+            self._build_rollout_model()
+
+    def init_worker(self):
+        self.hf_model: BasePolicy | None = None
+        self._build_rollout_model()
 
         rlt_feature_model_config = OmegaConf.select(
             self.cfg, "rollout.rlt_feature_model", default=None
@@ -171,17 +197,11 @@ class MultiStepRolloutWorker(Worker):
                 expert_model_dict = torch.load(self.cfg.runner.expert_ckpt_path)
                 self.expert_model.load_state_dict(expert_model_dict)
 
-        self.hf_model.eval()
         if self.expert_model is not None:
             self.expert_model.eval()
         if self.rlt_feature_model is not None:
             self.rlt_feature_model.eval()
 
-        if self.cfg.rollout.get("enable_torch_compile", False):
-            mode = self.cfg.rollout.get(
-                "torch_compile_mode", "max-autotune-no-cudagraphs"
-            )
-            self.hf_model.enable_torch_compile(mode=mode)
         if self.enable_cuda_graph and not self.enable_offload:
             self.hf_model.capture_cuda_graph(
                 train_batch_size=self.per_node_train_batch_size,
@@ -624,6 +644,7 @@ class MultiStepRolloutWorker(Worker):
     @Worker.timer("sync_model_from_actor")
     async def sync_model_from_actor(self):
         """Sync model parameters from the actor worker."""
+        self._ensure_rollout_model()
 
         async def recv_func() -> Any:
             return await self.broadcast(
@@ -668,6 +689,9 @@ class MultiStepRolloutWorker(Worker):
 
         gc.collect()
         self.torch_platform.empty_cache()
+        # Bucket receive and checkpoint reconstruction both use large temporary
+        # CPU allocations. Return them before OPD teacher preloading begins.
+        trim_host_memory()
 
     @Worker.timer("generate_one_epoch")
     async def generate_one_epoch(self, input_channel: Channel, output_channel: Channel):
@@ -774,7 +798,10 @@ class MultiStepRolloutWorker(Worker):
             await self.generate_one_epoch(input_channel, output_channel)
 
         if self.enable_offload:
-            self.offload_model()
+            if self.release_model_after_generate:
+                self.release_model()
+            else:
+                self.offload_model()
 
     @Worker.timer("evaluate")
     async def evaluate(self, input_channel: Channel, output_channel: Channel):
@@ -849,9 +876,13 @@ class MultiStepRolloutWorker(Worker):
                         )
 
             if self.enable_offload:
-                self.offload_model()
+                if self.release_model_after_generate:
+                    self.release_model()
+                else:
+                    self.offload_model()
 
     def offload_model(self):
+        self._ensure_rollout_model()
         if self.enable_cuda_graph:
             self.hf_model.release_cuda_graph()
         self.hf_model.to("cpu")
@@ -859,19 +890,45 @@ class MultiStepRolloutWorker(Worker):
             self.rlt_feature_model.to("cpu")
         if self.expert_model is not None:
             self.expert_model.to("cpu")
+        self._rollout_model_on_device = False
         self.torch_platform.empty_cache()
 
+    def release_model(self) -> None:
+        """Destroy phase-scoped rollout weights to reclaim host and device memory."""
+        if self.hf_model is None:
+            return
+        if self.enable_cuda_graph:
+            self.hf_model.release_cuda_graph()
+        self.hf_model = None
+        self._rollout_model_on_device = False
+        clear_memory()
+        trim_host_memory()
+
     def reload_model(self):
+        self._ensure_rollout_model()
+        if self._rollout_model_on_device:
+            return
         self.hf_model.to(self.device)
         if self.rlt_feature_model is not None:
             self.rlt_feature_model.to(self.device)
         if self.expert_model is not None:
             self.expert_model.to(self.device)
+        self._rollout_model_on_device = True
         if self.enable_cuda_graph:
             self.hf_model.capture_cuda_graph(
                 train_batch_size=self.per_node_train_batch_size,
                 eval_batch_size=self.per_node_eval_batch_size,
             )
+        # Moving a phase-scoped rollout replica to the accelerator makes its CPU
+        # parameter storage reclaimable. Explicit trimming prevents seven copies
+        # from overlapping with seven CPU OPD teachers in long-running jobs.
+        trim_host_memory()
+
+    @Worker.timer("rollout/prepare_for_generate")
+    def prepare_for_generate(self) -> None:
+        """Move rollout replicas to accelerators before teacher preloading."""
+        if self.enable_offload:
+            self.reload_model()
 
     @staticmethod
     def _infer_env_batch_size(obs_batch: dict[str, Any]) -> int:

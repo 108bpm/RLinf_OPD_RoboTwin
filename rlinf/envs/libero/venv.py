@@ -20,6 +20,7 @@ from typing import Any, Callable, Optional, Union
 import gym
 import numpy as np
 
+from rlinf.envs.libero.egl import normalize_mujoco_egl_device_id
 from rlinf.envs.libero.utils import get_libero_type
 from rlinf.envs.venv import (
     BaseVectorEnv,
@@ -96,6 +97,7 @@ def _worker(
         return None
 
     parent.close()
+    normalize_mujoco_egl_device_id()
     env = env_fn_wrapper.data()
     try:
         while True:

@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import atexit
+import ctypes
 import gc
 import importlib
 import os
@@ -38,6 +39,21 @@ def clear_memory(sync=True):
     gc.collect()
     Worker.torch_platform.ipc_collect()
     Worker.torch_platform.empty_cache()
+
+
+def trim_host_memory() -> None:
+    """Return unused glibc allocator pages to the operating system when possible."""
+    gc.collect()
+    if not sys.platform.startswith("linux"):
+        return
+    try:
+        libc = ctypes.CDLL(None)
+        malloc_trim = libc.malloc_trim
+    except (AttributeError, OSError):
+        return
+    malloc_trim.argtypes = [ctypes.c_size_t]
+    malloc_trim.restype = ctypes.c_int
+    malloc_trim(0)
 
 
 def apply_func_to_dict(func, dictionary):
