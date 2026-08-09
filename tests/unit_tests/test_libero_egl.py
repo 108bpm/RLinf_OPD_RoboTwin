@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for LIBERO EGL device normalization."""
+"""Tests for LIBERO EGL device selection."""
 
 import os
 
@@ -24,13 +24,13 @@ from rlinf.envs.libero.egl import normalize_mujoco_egl_device_id
 @pytest.mark.parametrize(
     ("visible_devices", "selected_device", "expected_device"),
     [
-        ("1", "1", "0"),
-        ("3,5", "5", "1"),
-        ("3,5", "1", "1"),
-        ("1", None, "0"),
+        ("1", "1", "1"),
+        ("3,5", "5", "5"),
+        ("3,5", "1", "5"),
+        ("1", None, "1"),
     ],
 )
-def test_normalizes_egl_device_to_process_local_index(
+def test_normalizes_egl_device_to_node_local_index(
     monkeypatch, visible_devices, selected_device, expected_device
 ):
     monkeypatch.setenv("MUJOCO_GL", "egl")

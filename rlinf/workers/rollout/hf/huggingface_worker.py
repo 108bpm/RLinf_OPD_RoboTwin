@@ -15,6 +15,7 @@
 import asyncio
 import copy
 import gc
+import random
 import time
 from typing import Any, Callable, Literal, Optional
 
@@ -211,6 +212,64 @@ class MultiStepRolloutWorker(Worker):
         self.setup_sample_params()
         if self.enable_offload:
             self.offload_model()
+
+    def load_eval_model(
+        self,
+        checkpoint_path: str | None = None,
+        model_path: str | None = None,
+    ) -> dict[str, str | None]:
+        """Replace weights between standalone evaluations without rebuilding envs.
+
+        Args:
+            checkpoint_path: Full RLinf state-dict checkpoint to load into the
+                current model. ``None`` keeps the model's existing weights.
+            model_path: Optional Hugging Face model directory. A different path
+                rebuilds the model, which is used when switching from the OPD
+                student architecture instance to the teacher checkpoint.
+
+        Returns:
+            The model and checkpoint paths active after the load.
+        """
+        if not self.only_eval:
+            raise RuntimeError("load_eval_model is only available in eval-only mode")
+
+        current_model_path = str(self.cfg.rollout.model.model_path)
+        if model_path is not None and str(model_path) != current_model_path:
+            self.release_model()
+            with open_dict(self.cfg.rollout.model):
+                self.cfg.rollout.model.model_path = str(model_path)
+            self.model_cfg = self.cfg.rollout.model
+            self._build_rollout_model()
+            current_model_path = str(model_path)
+
+        if checkpoint_path is not None:
+            # mmap shares checkpoint pages across the seven local readers and
+            # avoids materializing seven additional 15-GiB CPU copies.
+            model_dict = torch.load(
+                checkpoint_path,
+                map_location="cpu",
+                mmap=True,
+                weights_only=True,
+            )
+            self.hf_model.load_state_dict(model_dict, strict=True)
+            del model_dict
+            gc.collect()
+            trim_host_memory()
+
+        self.hf_model.eval()
+        return {
+            "model_path": current_model_path,
+            "checkpoint_path": checkpoint_path,
+        }
+
+    def reset_eval_rng(self, seed: int = 0) -> None:
+        """Reset per-rank sampling RNGs for a fair checkpoint comparison."""
+        rank_seed = int(seed) + int(self._rank)
+        random.seed(rank_seed)
+        np.random.seed(rank_seed)
+        torch.manual_seed(rank_seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(rank_seed)
 
     def setup_sample_params(self):
         # sampling parameters for rollout

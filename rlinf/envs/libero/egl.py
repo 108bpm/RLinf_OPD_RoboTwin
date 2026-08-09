@@ -18,13 +18,13 @@ import os
 
 
 def normalize_mujoco_egl_device_id() -> None:
-    """Convert a node-local EGL device ID to its process-local CUDA index.
+    """Normalize an EGL device selection to a node-local NVIDIA device ID.
 
     Robosuite 1.4 validates ``MUJOCO_EGL_DEVICE_ID`` against the node-local IDs
-    in ``CUDA_VISIBLE_DEVICES`` while importing, but its EGL context later uses
-    the value as an index into the process-visible device list. RLinf therefore
-    keeps the node-local value through import and normalizes it only inside the
-    spawned LIBERO environment process before an EGL context is created.
+    in ``CUDA_VISIBLE_DEVICES`` while importing. Its EGL context then indexes
+    ``eglQueryDevicesEXT()``, which exposes node-local physical devices even
+    when CUDA visibility is restricted. Preserve a scheduler-provided physical
+    ID, or translate a process-local fallback index back to that physical ID.
     """
     if os.environ.get("MUJOCO_GL", "").strip().lower() != "egl":
         return
@@ -39,14 +39,14 @@ def normalize_mujoco_egl_device_id() -> None:
 
     selected_device = os.environ.get("MUJOCO_EGL_DEVICE_ID")
     if selected_device in visible_devices:
-        process_local_id = visible_devices.index(selected_device)
+        node_local_id = selected_device
     elif (
         selected_device is not None
         and selected_device.isdigit()
         and int(selected_device) < len(visible_devices)
     ):
-        process_local_id = int(selected_device)
+        node_local_id = visible_devices[int(selected_device)]
     else:
-        process_local_id = 0
+        node_local_id = visible_devices[0]
 
-    os.environ["MUJOCO_EGL_DEVICE_ID"] = str(process_local_id)
+    os.environ["MUJOCO_EGL_DEVICE_ID"] = str(node_local_id)
