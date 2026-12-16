@@ -20,7 +20,7 @@ import torch
 from omegaconf import DictConfig
 
 
-def get_model(cfg: DictConfig, torch_dtype=None):
+def get_model(cfg: DictConfig, torch_dtype=None, *, strict: bool = False):
     import glob
 
     import openpi.shared.download as download
@@ -67,25 +67,52 @@ def get_model(cfg: DictConfig, torch_dtype=None):
     if actor_model_config.train_expert_only:
         model.freeze_vlm()
 
-    # Load weights from checkpoint if it's a checkpoint directory, otherwise load from safetensors
-    if os.path.exists(full_weights_path):
-        # Direct checkpoint directory
-        model_state_dict = torch.load(full_weights_path, map_location="cpu")
-        model.load_state_dict(model_state_dict, strict=False)
-    elif os.path.exists(actor_full_weights_path):
-        # Checkpoint directory from runner
-        model_state_dict = torch.load(actor_full_weights_path, map_location="cpu")
-        model.load_state_dict(model_state_dict, strict=False)
+    aim_mode = actor_model_config.aim_value_mode
+    weights_path = next(
+        (
+            path
+            for path in (full_weights_path, actor_full_weights_path)
+            if os.path.isfile(path)
+        ),
+        None,
+    )
+    if weights_path:
+        state_dict = torch.load(weights_path, map_location="cpu")
     else:
-        # Original model directory with safetensors files
+        if aim_mode in ("online", "masked"):
+            raise FileNotFoundError(
+                "AIM evaluation requires the SFT global_step or actor directory "
+                "with model_state_dict/full_weights.pt"
+            )
         weight_paths = sorted(glob.glob(os.path.join(checkpoint_dir, "*.safetensors")))
         if not weight_paths:
             weight_paths = [os.path.join(checkpoint_dir, "model.safetensors")]
-        all_state_dict = {}
+        state_dict = {}
         for weight_path in weight_paths:
-            state_dict = safetensors.torch.load_file(weight_path, device="cpu")
-            all_state_dict.update(state_dict)
-        model.load_state_dict(all_state_dict, strict=False)
+            state_dict.update(safetensors.torch.load_file(weight_path, device="cpu"))
+
+    starvla = (
+        config_name == "pi05_aloha_robotwin"
+        and "action_head.action_in_proj.weight" in state_dict
+    )
+    if starvla:
+        from rlinf.models.embodiment.openpi.aim_value import convert_starvla_pi05
+
+        state_dict = convert_starvla_pi05(state_dict)
+
+    missing, unexpected = model.load_state_dict(
+        state_dict,
+        strict=strict
+        or aim_mode in ("online", "masked")
+        or (starvla and aim_mode == "off"),
+    )
+    if aim_mode == "train":
+        adapter_keys = {f"aim_adapter.{key}" for key in model.aim_adapter.state_dict()}
+        if unexpected or (missing and set(missing) != adapter_keys):
+            raise RuntimeError(
+                f"Incompatible Pi0.5 base: missing={missing[:5]}, unexpected={unexpected[:5]}"
+            )
+    del state_dict
 
     model.paligemma_with_expert.to_bfloat16_for_selected_params("bfloat16")
     # fsdp replace

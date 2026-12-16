@@ -22,6 +22,9 @@
   <sub>RLinf: 为具身智能和智能体而生的强化学习框架</sub>
 </h1>
 
+**[RoboTwin 2.0 · π₀.₅ 普通 SFT 与 AIM V 一键实验交接手册](README_RoboTwin.md)**
+
+
 RLinf 是一个灵活且可扩展的开源框架，专为具身智能和智能体而设计。名称中的 “inf” 既代表 `Infrastructure`，强调其作为新一代训练坚实基础的作用；也代表 `Infinite`，寓意其支持开放式学习、持续泛化以及智能发展的无限可能。
 
 <div align="center">

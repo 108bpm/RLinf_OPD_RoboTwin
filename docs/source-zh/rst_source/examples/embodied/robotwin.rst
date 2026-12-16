@@ -346,3 +346,20 @@ RoboTwin 支持 46 个操作任务。RLinf 提供了以下 ready-to-run 环境�
 
    OpenVLA-OFT 结果使用 ``demo_randomized`` 设置。OpenPI 结果使用 ``demo_clean``。
    任务级仿真选项见 `RoboTwin configuration documentation <https://robotwin-platform.github.io/doc/usage/configurations.html>`__。
+
+用 AIM 的 V 训练和测评 π₀.₅
+----------------------------------------
+
+在仓库根目录设置持久化工作目录和已分配的可见 GPU，以下以单机四卡为例。
+启动器安装 OpenPI、RoboTwin 和独立的 AIM 环境，并下载 π₀.₅ 基座、AIM、Wan 组件和官方 clean 专家数据。
+
+.. code-block:: bash
+
+   export RUN_ROOT=/mnt/experiments/robotwin-pi05-v1
+   export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0,1,2,3}"
+   bash examples/sft/run_robotwin_pi05.sh --micro-batch 1 --cache-batch 2
+
+普通 SFT 及其 10 个检查点的 easy 测评优先。随后冻结 AIM，按相同专家轨迹生成 V 缓存，再训练带 V 的 π₀.₅。
+两组共用 ``robotwin_pi05_sft.yaml``，每任务 50 条轨迹，全局 batch 128，动作块 32，训练 30,000 步，每 3,000 步保存。
+``online`` 每个动作块重新推理 V，``masked`` 跳过 V 残差和 AIM 推理。每个任务每种模式每个检查点运行 50 回合。
+在同一目录重跑可恢复队列。完整的资产路径和验收说明见仓库根目录 ``README_RoboTwin.md``。

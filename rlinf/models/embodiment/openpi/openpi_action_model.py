@@ -66,6 +66,8 @@ class OpenPi0Config(Pi0Config):
     joint_logprob: bool = False  # designed for flow-noise
     double_layer: bool = False  # designed for flow-sde without acceleration
     ignore_last: bool = False  # ignore the last action for noise injection
+    aim_value_mode: Literal["off", "train", "online", "masked"] = "off"
+    aim_value_dropout: float = 0.3
     # critic
     detach_critic_input: bool = False  # detach critic input with the action expert
     chunk_critic_input: bool = False  # use only the action chunk for critic estimation
@@ -130,6 +132,8 @@ class OpenPi0ForRLActionPrediction(PI0Pytorch, BasePolicy):
             no_split_modules.append("ExploreNoiseNet")
         if self.config.use_rlt:
             no_split_modules.append("RLTSelfAttentionLayer")
+        if self.config.aim_value_mode != "off":
+            no_split_modules.append("AimValueAdapter")
         return no_split_modules
 
     @property
@@ -161,6 +165,23 @@ class OpenPi0ForRLActionPrediction(PI0Pytorch, BasePolicy):
         assert not (self.config.double_layer and self.config.joint_logprob), (
             "double_layer and joint_logprob can not be set at the same time"
         )
+
+        if config.aim_value_mode != "off":
+            from rlinf.models.embodiment.openpi.aim_value import AimValueAdapter
+
+            if config.aim_value_mode not in ("train", "online", "masked"):
+                raise ValueError(f"Unknown AIM mode: {config.aim_value_mode}")
+            if (
+                config.config_name != "pi05_aloha_robotwin"
+                or config.use_dsrl
+                or config.use_rlt
+            ):
+                raise ValueError("AIM V requires the RoboTwin Pi0.5 SFT policy")
+            width = (
+                self.paligemma_with_expert.paligemma.language_model.config.hidden_size
+            )
+            self.aim_adapter = AimValueAdapter(width, config.aim_value_dropout)
+            self.aim_client = None
 
         # rl model init
         if self.config.value_after_vlm:
@@ -392,8 +413,12 @@ class OpenPi0ForRLActionPrediction(PI0Pytorch, BasePolicy):
         actions = actions.to(dtype=torch.float32)
 
         # PI0Pytorch.forward returns per-element MSE (reduction="none").
-        if self.config.use_rlt:
-            loss, prefix_output, prefix_mask = self._sft_forward_with_rlt_prefix(
+        if self.config.aim_value_mode == "train":
+            loss, _, _ = self._sft_forward_with_prefix(
+                observation, actions, aim_value=data["aim_value"]
+            )
+        elif self.config.use_rlt:
+            loss, prefix_output, prefix_mask = self._sft_forward_with_prefix(
                 observation, actions
             )
         else:
@@ -415,7 +440,7 @@ class OpenPi0ForRLActionPrediction(PI0Pytorch, BasePolicy):
             "rlt_loss": rlt_loss,
         }
 
-    def _sft_forward_with_rlt_prefix(self, observation, actions):
+    def _sft_forward_with_prefix(self, observation, actions, aim_value=None):
         images, img_masks, lang_tokens, lang_masks, state = (
             self._preprocess_observation(observation, train=True)
         )
@@ -430,6 +455,8 @@ class OpenPi0ForRLActionPrediction(PI0Pytorch, BasePolicy):
         prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(
             images, img_masks, lang_tokens, lang_masks
         )
+        if aim_value is not None:
+            prefix_embs = self.aim_adapter(prefix_embs, prefix_pad_masks, aim_value)
         suffix_embs, suffix_pad_masks, suffix_att_masks, adarms_cond = (
             self.embed_suffix(state, x_t, time)
         )
@@ -478,6 +505,8 @@ class OpenPi0ForRLActionPrediction(PI0Pytorch, BasePolicy):
         v_t = self._apply_checkpoint(action_out_proj_func, suffix_out)
         loss = F.mse_loss(u_t, v_t, reduction="none")
 
+        if not self.config.use_rlt:
+            return loss, None, None
         prefix_output, prefix_pad_masks = self._select_rlt_prefix_embeddings(
             prefix_output.detach(), prefix_pad_masks, lang_tokens
         )
@@ -875,9 +904,15 @@ class OpenPi0ForRLActionPrediction(PI0Pytorch, BasePolicy):
             forward_action = noise_actions  # Used for SAC training
 
         else:
-            # Non-DSRL or eval mode
+            sampling_kwargs = {}
+            if self.config.aim_value_mode == "online":
+                from rlinf.models.embodiment.openpi.aim_client import AimClient
+
+                if self.aim_client is None:
+                    self.aim_client = AimClient(observation.state.device)
+                sampling_kwargs["aim_value"] = self.aim_client.predict(env_obs)
             outputs = self.sample_actions(
-                observation, mode=mode, compute_values=compute_values
+                observation, mode=mode, compute_values=compute_values, **sampling_kwargs
             )
             actions = self.output_transform(
                 {"actions": outputs["actions"], "state": observation.state}
@@ -928,6 +963,7 @@ class OpenPi0ForRLActionPrediction(PI0Pytorch, BasePolicy):
         noise=None,
         mode="train",
         compute_values=True,
+        aim_value=None,
     ) -> torch.Tensor:
         """Do a full inference forward and compute the action (batch_size x num_steps x num_motors)"""
         bsize = observation.state.shape[0]
@@ -944,7 +980,7 @@ class OpenPi0ForRLActionPrediction(PI0Pytorch, BasePolicy):
         )
 
         prefix_output, prefix_pad_masks, past_key_values = self._build_prefix_cache(
-            images, img_masks, lang_tokens, lang_masks
+            images, img_masks, lang_tokens, lang_masks, aim_value=aim_value
         )
 
         return self._sample_actions_with_prefix_cache(
@@ -1208,11 +1244,15 @@ class OpenPi0ForRLActionPrediction(PI0Pytorch, BasePolicy):
         v_t = self.action_out_proj(suffix_out)
         return v_t, suffix_out
 
-    def _build_prefix_cache(self, images, img_masks, lang_tokens, lang_masks):
+    def _build_prefix_cache(
+        self, images, img_masks, lang_tokens, lang_masks, *, aim_value=None
+    ):
         """Embed prefix tokens and compute KV cache for efficient suffix generation."""
         prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(
             images, img_masks, lang_tokens, lang_masks
         )
+        if self.config.aim_value_mode == "online":
+            prefix_embs = self.aim_adapter(prefix_embs, prefix_pad_masks, aim_value)
         prefix_att_2d_masks = make_att_2d_masks(prefix_pad_masks, prefix_att_masks)
         prefix_position_ids = torch.cumsum(prefix_pad_masks, dim=1) - 1
         prefix_att_2d_masks_4d = self._prepare_attention_masks_4d(prefix_att_2d_masks)

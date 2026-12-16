@@ -59,6 +59,11 @@ def main(cfg) -> None:
     )
 
     runner.init_workers()
+    if cfg.rollout.model.get("openpi", {}).get("aim_value_mode") in (
+        "online",
+        "masked",
+    ):
+        rollout_group.reset_eval_rng(cfg.env.eval.seed).wait()
     runner.run()
 
 

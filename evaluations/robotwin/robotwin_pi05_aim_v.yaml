@@ -1,0 +1,85 @@
+defaults:
+- env/robotwin_adjust_bottle@env.eval
+- model/pi0_5@rollout.model
+- _self_
+- override hydra/job_logging: stdout
+hydra:
+  run:
+    dir: .
+  output_subdir: null
+  searchpath:
+  - file://${oc.env:EMBODIED_PATH}/config/
+cluster:
+  num_nodes: 1
+  component_placement:
+    env, rollout: '0'
+runner:
+  task_type: embodied_eval
+  logger:
+    log_path: ../results
+    project_name: rlinf
+    experiment_name: robotwin_pi05_aim_v_${rollout.model.openpi.aim_value_mode}
+    logger_backends:
+    - tensorboard
+  max_epochs: 1000
+  max_steps: -1
+  only_eval: true
+  val_check_interval: -1
+  save_interval: -1
+  resume_dir: null
+  ckpt_path: null
+env:
+  group_name: EnvGroup
+  enable_offload: true
+  eval:
+    rollout_epoch: 1
+    total_num_envs: 2
+    auto_reset: true
+    ignore_terminations: true
+    max_episode_steps: 200
+    reward_coef: 1.0
+    max_steps_per_rollout_epoch: 224
+    group_size: 1
+    use_fixed_reset_state_ids: true
+    is_eval: true
+    assets_path: ${oc.env:ROBOTWIN_PATH}
+    seeds_path: ${oc.env:REPO_PATH}/rlinf/envs/robotwin/seeds/eval_seeds.json
+    video_cfg:
+      save_video: false
+      video_base_dir: ${runner.logger.log_path}/video/eval
+    center_crop: false
+    task_config:
+      embodiment:
+      - aloha-agilex
+      camera:
+        collect_wrist_camera: true
+      domain_randomization:
+        random_background: false
+        cluttered_table: false
+        clean_background_rate: 1
+        random_head_camera_dis: 0
+        random_table_height: 0
+        random_light: false
+        crazy_random_light_rate: 0
+    seed: 101
+rollout:
+  group_name: RolloutGroup
+  backend: huggingface
+  recompute_logprobs: false
+  enable_offload: true
+  pipeline_stage_num: 1
+  model:
+    model_path: ${oc.env:PI05_AIM_CHECKPOINT}
+    num_action_chunks: 32
+    action_dim: 14
+    add_value_head: false
+    num_steps: 5
+    openpi:
+      config_name: pi05_aloha_robotwin
+      num_images_in_input: 3
+      noise_level: 0.3
+      detach_critic_input: true
+      action_horizon: 32
+      aim_value_mode: online
+    openpi_data:
+      norm_stats_path: ${oc.env:ROBOTWIN_SFT_INPUTS}/norm_stats.json

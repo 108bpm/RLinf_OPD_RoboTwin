@@ -22,6 +22,9 @@
   <sub>RLinf: Reinforcement Learning Infrastructure for Embodied and Agentic AI</sub>
 </h1>
 
+**[RoboTwin 2.0 · π₀.₅ SFT and AIM V experiment guide (中文)](README_RoboTwin.md)**
+
+
 RLinf is a flexible and scalable open-source RL infrastructure designed for Embodied and Agentic AI. The 'inf' in RLinf stands for `Infrastructure`, highlighting its role as a robust backbone for next-generation training. It also stands for `Infinite`, symbolizing the system’s support for open-ended learning, continuous generalization, and limitless possibilities in intelligence development.
 
 <div align="center">

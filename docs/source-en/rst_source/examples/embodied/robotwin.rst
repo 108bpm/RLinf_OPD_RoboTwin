@@ -350,3 +350,20 @@ Videos are saved through the env video config:
    OpenVLA-OFT results use the ``demo_randomized`` setting. OpenPI results use
    ``demo_clean``. For task-level simulator options, see the
    `RoboTwin configuration documentation <https://robotwin-platform.github.io/doc/usage/configurations.html>`__.
+
+Train and evaluate π₀.₅ with AIM V
+----------------------------------------
+
+From the repository root, select persistent storage and the allocated GPUs. The example uses four GPUs on one node.
+The launcher installs OpenPI, RoboTwin and a separate AIM environment and downloads the π₀.₅ base, AIM, Wan components and official clean demonstrations.
+
+.. code-block:: bash
+
+   export RUN_ROOT=/mnt/experiments/robotwin-pi05-v1
+   export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0,1,2,3}"
+   bash examples/sft/run_robotwin_pi05.sh --micro-batch 1 --cache-batch 2
+
+The queue prioritizes plain SFT and easy evaluation of all 10 checkpoints. Frozen AIM then caches V on the same demonstrations before V-conditioned SFT.
+Both runs use ``robotwin_pi05_sft.yaml`` with 50 demonstrations per task, global batch 128, action chunk 32, 30,000 steps and saves every 3,000 steps.
+``online`` recomputes V before each action chunk. ``masked`` skips the V residual and AIM inference. Each task runs for 50 episodes per mode and checkpoint.
+Rerun in the same directory to resume. See ``README_RoboTwin.md`` at the repository root for asset paths and acceptance checks.

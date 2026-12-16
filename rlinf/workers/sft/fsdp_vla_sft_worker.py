@@ -60,6 +60,10 @@ class FSDPVlaSftWorker(FSDPSftWorker):
                 repo_id=repo_id,
                 data_kwargs=getattr(self.cfg.actor.model, "openpi_data", None),
             )
+            if self.cfg.data.get("robotwin_prepared", False):
+                from rlinf.data.datasets.robotwin_aim import build_aim_loader
+
+                return build_aim_loader(self.cfg, config, self._rank, self._world_size)
             data_loader = openpi_data_loader.create_data_loader(
                 config, framework="pytorch", shuffle=True
             )
@@ -119,6 +123,8 @@ class FSDPVlaSftWorker(FSDPSftWorker):
 
         if isinstance(self.data_loader, StatefulDataLoader):
             state = self.data_loader.state_dict()
+            if self.cfg.data.get("robotwin_prepared", False):
+                state = {"epoch": self._data_epoch, "loader": state}
 
             all_states = [None] * self._world_size
             torch.distributed.all_gather_object(all_states, state)
@@ -143,7 +149,14 @@ class FSDPVlaSftWorker(FSDPSftWorker):
             all_states = torch.load(
                 os.path.join(load_path, "data.pt"), weights_only=False
             )
-            state = all_states[self._rank]
+            if self.cfg.data.get("robotwin_prepared", False):
+                if len(all_states) != self._world_size:
+                    raise ValueError("Resume RoboTwin SFT with the original world size")
+                self._data_epoch = all_states[self._rank]["epoch"]
+                self.data_loader.sampler.set_epoch(self._data_epoch)
+                state = all_states[self._rank]["loader"]
+            else:
+                state = all_states[self._rank]
             self.data_loader.load_state_dict(state)
             self.data_iter = iter(self.data_loader)
 
@@ -161,6 +174,8 @@ class FSDPVlaSftWorker(FSDPSftWorker):
         if model_type == SupportedModel.OPENPI_PYTORCH:
             return max(1, len(self.data_loader) // self.gradient_accumulation)
         if model_type == SupportedModel.OPENPI:
+            if isinstance(self.data_loader, torch.utils.data.DataLoader):
+                return max(1, len(self.data_loader) // self.gradient_accumulation)
             num_batches = len(self._openpi_pytorch_dataloader(self.data_loader))
             return max(1, num_batches // self.gradient_accumulation)
         return super().get_max_steps_per_epoch()
