@@ -27,22 +27,27 @@ import torch
 from rlinf.data.datasets.robotwin_aim import CAMERAS, RoboTwinAimDataset
 from rlinf.models.embodiment.openpi import aim_client
 from rlinf.models.embodiment.openpi.aim_value import AimValueAdapter
-from rlinf.models.embodiment.openpi.aim_worker import pool_value
 
 
-def test_pool_excludes_current_frame_and_weights_cameras_equally():
-    decoded = torch.full((2, 3, 3, 30, 20), -1.0)
-    decoded[:, :, 0] = 1
-    decoded[0, :, 1:, 0, 0] = 1
-    decoded[1, :, 1:, 10:] = 1
-    torch.testing.assert_close(pool_value(decoded), torch.full((2,), 1 / 3))
+def test_spatial_positions_change_attention():
+    adapter = AimValueAdapter(8, 0).eval()
+    adapter.gate.data.fill_(1)
+    prefix = torch.randn(1, 3, 8)
+    keep = torch.ones(1, 3)
+    latent = torch.randn(1, 48, 1, 24, 20)
+    assert not torch.equal(
+        adapter(prefix, keep, latent), adapter(prefix, keep, latent.roll(10, -1))
+    )
+    latent[0, 0, 0, 0, 0] = float("nan")
+    with pytest.raises(ValueError):
+        adapter(prefix, keep, latent)
 
 
 def test_mask_and_zero_are_distinct_and_gradients_finite():
     adapter = AimValueAdapter(8, dropout=1.0)
     prefix = torch.randn(2, 3, 8)
     keep = torch.tensor([[True, False, True]] * 2)
-    values = torch.tensor([0.0, 1.0])
+    values = torch.zeros(2, 48, 1, 24, 20)
     assert torch.equal(adapter(prefix, keep, values), prefix)
     adapter.gate.data.fill_(0.25)
     assert torch.equal(adapter(prefix, keep, values), prefix)
@@ -74,8 +79,9 @@ for line in sys.stdin:
     with np.load(request["input"]) as data:
         assert np.all(data["wrist"] == 1) and np.all(data["right_wrist"] == 2)
         assert request["tasks"] == ["lift"] * len(data["seed"])
-        values = (data["primary"][:, 0, 0, 0] / 10).tolist()
-        os.write(1, (json.dumps(values) + "\\n").encode())
+        values = data["primary"][:,0,0,0]
+        np.save(request["output"], np.broadcast_to(values[:,None,None,None,None],(len(values),48,1,24,20)).astype(np.float16))
+        print("ready",flush=True)
 """
     )
     cache = tmp_path / "scores"
@@ -98,10 +104,11 @@ for line in sys.stdin:
     finally:
         client.close()
     dataset = RoboTwinAimDataset(tmp_path, cache, 16, dict)
-    assert dataset[2]["aim_value"] == pytest.approx(0.3)
-    np.savez(
-        cache / "00003.npz", episode_index=3, frame_index=[0, 16, 31], value=[0, 0, 0]
-    )
+    assert np.all(dataset[2]["aim_value"] == 3)
+    path = cache / "00003.npy"
+    records = np.load(path)
+    records["frame"][-1] += 1
+    np.save(path, records)
     with pytest.raises(ValueError, match="mismatch"):
         RoboTwinAimDataset(tmp_path, cache, 16, dict)
 
@@ -153,7 +160,7 @@ def test_pi05_training_and_paired_eval(monkeypatch):
     batch = {
         "observation": Observation(images={}, image_masks={}, state=state),
         "actions": torch.zeros(2, 2, 32),
-        "aim_value": torch.tensor([0.1, 0.9]),
+        "aim_value": torch.randn(2, 48, 1, 24, 20),
     }
     loss = model.sft_forward(batch)
     loss.backward()
@@ -270,6 +277,9 @@ def test_queue_prioritizes_baseline_and_pairs_checkpoints(tmp_path, monkeypatch)
         queue, "partition", lambda args, devices: events.append(("cache", len(devices)))
     )
     queue.main()
+    assert (tmp_path / "aim_latent_v1/protocol.json").read_bytes() == (
+        tmp_path / "protocol.json"
+    ).read_bytes()
     assert events == [
         ("train", "baseline"),
         ("baseline", "baseline"),

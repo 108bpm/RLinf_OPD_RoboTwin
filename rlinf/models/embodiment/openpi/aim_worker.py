@@ -15,7 +15,6 @@
 """Run frozen AIM in its own Python environment for RoboTwin V inference."""
 
 import json
-import math
 import os
 import sys
 from functools import lru_cache
@@ -26,25 +25,8 @@ import torch
 from torch.nn import functional as F
 
 
-def pool_value(decoded: torch.Tensor) -> torch.Tensor:
-    """Average the top 1% intensity over future frames for each camera."""
-    maps = ((decoded[:, :, 1:].float().mean(dim=1) + 1) / 2).clamp(0, 1)
-    height, width = maps.shape[-2:]
-    views = (
-        maps[..., : height // 3, : width // 2],
-        maps[..., : height // 3, width // 2 :],
-        maps[..., height // 3 :, :],
-    )
-    scores = []
-    for view in views:
-        pixels = view.flatten(start_dim=-2)
-        top = pixels.topk(math.ceil(pixels.shape[-1] / 100)).values
-        scores.append(top.mean(dim=(-1, -2)))
-    return torch.stack(scores).mean(dim=0)
-
-
 class AimPrior:
-    """Predict spatial intensity from the current head and two wrist views."""
+    """Predict spatial value latents from the current head and two wrist views."""
 
     def __init__(self, steps: int) -> None:
         from wan_va.configs import VA_CONFIGS
@@ -111,8 +93,8 @@ class AimPrior:
         return (latent - self.mean) / self.std
 
     @torch.inference_mode()
-    def predict(self, images: dict, tasks: list[str]) -> list[float]:
-        """Run independent joint video/mask predictions and return only V."""
+    def predict(self, images: dict, tasks: list[str]) -> np.ndarray:
+        """Run independent joint video/mask predictions and return future mask latents."""
         head = self.encode_view(images["primary"], (self.cfg.height, self.cfg.width))
         wrist_size = (self.cfg.height // 2, self.cfg.width // 2)
         left = self.encode_view(images["wrist"], wrist_size)
@@ -120,8 +102,8 @@ class AimPrior:
         conditioned = torch.cat((torch.cat((left, right), dim=-1), head), dim=-2)
         text = torch.cat([self.encode_task(task) for task in tasks]).to(self.device)
         mask = self._denoise(conditioned, text, images["seed"])
-        decoded = self.vae.decode(mask * self.std + self.mean).sample
-        return pool_value(decoded).tolist()
+        # Keep normalized future mask latents in the native camera layout.
+        return mask[:, :, 1:].contiguous().half().cpu().numpy()
 
     def _denoise(
         self, conditioned: torch.Tensor, text: torch.Tensor, seeds: np.ndarray
@@ -191,8 +173,9 @@ def main() -> None:
         for line in sys.stdin:
             request = json.loads(line)
             with np.load(request["input"], allow_pickle=False) as images:
-                scores = model.predict(images, request["tasks"])
-            print(json.dumps(scores, allow_nan=False), file=responses, flush=True)
+                latents = model.predict(images, request["tasks"])
+            np.save(request["output"], latents, allow_pickle=False)
+            print("ready", file=responses, flush=True)
 
 
 if __name__ == "__main__":

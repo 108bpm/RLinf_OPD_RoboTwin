@@ -13,7 +13,7 @@
 # limitations under the License.
 
 
-"""RoboTwin Pi0.5 SFT with aligned, cached AIM scores."""
+"""RoboTwin Pi0.5 SFT with aligned, cached AIM mask latents."""
 
 import dataclasses
 import io
@@ -38,17 +38,25 @@ def decode_camera(frame: np.ndarray | bytes) -> np.ndarray:
     return frame
 
 
-def read_values(path: Path, episode: int, frames: np.ndarray) -> np.ndarray:
-    """Read the scalar field from either V-only or legacy Z/V caches."""
-    with np.load(path, allow_pickle=False) as cache:
-        if cache["episode_index"].item() != episode or not np.array_equal(
-            cache["frame_index"], frames
-        ):
-            raise ValueError(f"AIM episode/frame mismatch in {path}")
-        values = cache["value"]
-    if values.shape != frames.shape or not ((values >= 0) & (values <= 1)).all():
-        raise ValueError(f"Invalid AIM values in {path}")
-    return values.astype(np.float32)
+CACHE_DTYPE = np.dtype(
+    [("episode", "<i8"), ("frame", "<i8"), ("latent", "<f2", (48, 1, 24, 20))]
+)
+
+
+def read_values(
+    path: Path, episode: int, frames: np.ndarray, *, validate: bool = True
+) -> np.ndarray:
+    """Check frame identity without retaining the whole corpus in RAM."""
+    cache = np.load(path, mmap_mode="r", allow_pickle=False)
+    if cache.dtype != CACHE_DTYPE or cache.shape != frames.shape:
+        raise ValueError(f"Invalid AIM latent cache in {path}")
+    if not (cache["episode"] == episode).all() or not np.array_equal(
+        cache["frame"], frames
+    ):
+        raise ValueError(f"AIM episode/frame mismatch in {path}")
+    if validate and not np.isfinite(cache["latent"]).all():
+        raise ValueError(f"Nonfinite AIM latents in {path}")
+    return cache["latent"]
 
 
 class RoboTwinAimDataset:
@@ -77,12 +85,18 @@ class RoboTwinAimDataset:
                     raise ValueError(
                         f"Invalid RoboTwin frames or action horizon in {name}"
                     )
-            values = (
-                read_values(cache / name, episode, frames)
-                if cache is not None
-                else [None] * len(frames)
-            )
-            self.samples.extend((name, i, v) for i, v in enumerate(values))
+            if cache is not None:
+                read_values(
+                    cache / f"{episode:05d}.npy", episode, frames, validate=False
+                )
+            self.samples.extend((name, i, episode) for i in range(len(frames)))
+        self.cache = cache
+
+    @lru_cache(maxsize=16)
+    def _latents(self, episode: int) -> np.ndarray:
+        return np.load(
+            self.cache / f"{episode:05d}.npy", mmap_mode="r", allow_pickle=False
+        )["latent"]
 
     def __len__(self) -> int:
         return len(self.samples)
@@ -93,7 +107,7 @@ class RoboTwinAimDataset:
             return dict(data)
 
     def __getitem__(self, index: int) -> dict:
-        name, i, value = self.samples[index]
+        name, i, episode = self.samples[index]
         data = self._episode(name)
         item = self.transform(
             {
@@ -106,8 +120,8 @@ class RoboTwinAimDataset:
                 "prompt": data["prompt"].item(),
             }
         )
-        if value is not None:
-            item["aim_value"] = value
+        if self.cache is not None:
+            item["aim_value"] = self._latents(episode)[i].copy()
         return item
 
 

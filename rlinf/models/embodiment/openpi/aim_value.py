@@ -13,7 +13,7 @@
 # limitations under the License.
 
 
-"""Pi0.5 prefix conditioning with one frozen AIM score per observation."""
+"""Pi0.5 prefix conditioning with frozen AIM spatial value latents per observation."""
 
 import torch
 from torch import nn
@@ -36,42 +36,41 @@ def convert_starvla_pi05(weights: dict[str, torch.Tensor]) -> dict[str, torch.Te
 
 
 class AimValueAdapter(nn.Module):
-    """Apply the single-value-token specialization of Cosmos prefix steering."""
+    """Attend to position-aware patches of the future AIM mask latent."""
 
     def __init__(self, width: int, dropout: float) -> None:
         super().__init__()
         if not 0 <= dropout <= 1:
             raise ValueError("aim_value_dropout must be in [0, 1]")
         self.dropout = dropout
+        # Nonoverlapping patches align with both wrist and head boundaries.
         self.encoder = nn.Sequential(
-            nn.LayerNorm(3),
-            nn.Linear(3, 256),
-            nn.SiLU(),
-            nn.Linear(256, width),
-            nn.LayerNorm(width),
+            nn.Linear(48 * 4, 256), nn.SiLU(), nn.LayerNorm(256)
         )
-        # With only one key, softmax is always one. Fold the attention value
-        # and output projections into one linear map shared by all queries.
-        self.output = nn.Linear(width, width)
+        self.position = nn.Parameter(torch.randn(1, 120, 256) * 0.02)
+        self.query = nn.Sequential(nn.LayerNorm(width), nn.Linear(width, 256))
+        self.kv = nn.Linear(256, 512)
+        self.output = nn.Linear(256, width, bias=False)
         self.gate = nn.Parameter(torch.zeros(1))
 
     def forward(
         self, prefix: torch.Tensor, padding_mask: torch.Tensor, value: torch.Tensor
     ) -> torch.Tensor:
-        """Add the gated residual to valid tokens, dropping V per SFT example."""
+        """Fuse the packed camera grid with valid prefix tokens."""
         batch = prefix.shape[0]
-        value = torch.as_tensor(value, device=prefix.device, dtype=torch.float32)
-        if value.shape not in ((batch,), (batch, 1)):
-            raise ValueError("Expected one AIM value per observation")
-        value = value.reshape(batch)
-        if not ((value >= 0) & (value <= 1)).all():
-            raise ValueError("AIM values must be finite and in [0, 1]")
-        # Compute logits before casting to bfloat16, including at V=0 or 1.
-        value = value.clamp(1e-4, 1 - 1e-4)
-        features = torch.stack((value, 1 - value, torch.logit(value)), dim=-1)
-        token = self.encoder(features.to(self.gate.dtype))
-        residual = self.gate.tanh() * self.output(token)
+        value = torch.as_tensor(value, device=prefix.device, dtype=self.gate.dtype)
+        if value.shape != (batch, 48, 1, 24, 20) or not torch.isfinite(value).all():
+            raise ValueError("Expected finite AIM mask latents [B,48,1,24,20]")
+        patches = value.reshape(batch, 48, 1, 12, 2, 10, 2).permute(0, 2, 3, 5, 1, 4, 6)
+        tokens = self.encoder(patches.reshape(batch, 120, 192)) + self.position
+        q = self.query(prefix.to(self.gate.dtype))
+        k, v = self.kv(tokens).chunk(2, dim=-1)
+        heads = [x.reshape(batch, -1, 4, 64).transpose(1, 2) for x in (q, k, v)]
+        context = nn.functional.scaled_dot_product_attention(*heads)
+        residual = self.gate.tanh() * self.output(
+            context.transpose(1, 2).reshape(batch, -1, 256)
+        )
         keep = padding_mask.bool()
         if self.training and self.dropout:
             keep = keep & (torch.rand(batch, 1, device=prefix.device) >= self.dropout)
-        return prefix + residual.to(prefix.dtype)[:, None, :] * keep[..., None]
+        return prefix + residual.to(prefix.dtype) * keep[..., None]

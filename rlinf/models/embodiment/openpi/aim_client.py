@@ -59,7 +59,7 @@ class AimClient:
             self.worker.wait()
 
     def predict(self, obs: dict, seeds: np.ndarray | None = None) -> torch.Tensor:
-        """Compute one scalar per current observation in environment order."""
+        """Compute future mask latents per current observation in environment order."""
         head = torch.as_tensor(obs["main_images"]).cpu().numpy()
         wrists = torch.as_tensor(obs["wrist_images"]).cpu().numpy()
         tasks = list(obs["task_descriptions"])
@@ -90,7 +90,10 @@ class AimClient:
                 right_wrist=wrists[:, 1],
                 seed=seeds,
             )
-            request = json.dumps({"input": str(path), "tasks": tasks})
+            output = path.with_suffix(".npy")
+            request = json.dumps(
+                {"input": str(path), "output": str(output), "tasks": tasks}
+            )
             try:
                 self.worker.stdin.write(request + "\n")
                 self.worker.stdin.flush()
@@ -99,13 +102,16 @@ class AimClient:
                 response = self.worker.stdout.readline()
                 if not response:
                     raise RuntimeError("AIM worker exited without returning V")
-                values = torch.tensor(json.loads(response), dtype=torch.float32)
+                if response.strip() != "ready":
+                    raise RuntimeError("Unexpected AIM response")
+                values = np.load(output, allow_pickle=False)
                 if (
-                    values.shape != (batch,)
-                    or not ((values >= 0) & (values <= 1)).all()
+                    values.shape != (batch, 48, 1, 24, 20)
+                    or values.dtype != np.float16
+                    or not np.isfinite(values).all()
                 ):
-                    raise ValueError("Invalid AIM batch or value outside [0, 1]")
-                return values
+                    raise ValueError("Invalid AIM mask latents")
+                return torch.from_numpy(values)
             except Exception:
                 self.close()
                 raise

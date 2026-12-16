@@ -228,6 +228,11 @@ def main() -> None:
         sweep(root, baseline, "baseline", devices, spec["tasks"])
         if args.baseline_only:
             return
+        root = root / "aim_latent_v1"
+        root.mkdir(exist_ok=True)
+        stage = root / "protocol.tmp"
+        stage.write_bytes(manifest.read_bytes())
+        stage.replace(root / "protocol.json")
         partition(
             [
                 "examples/sft/cache_robotwin_aim_v.py",

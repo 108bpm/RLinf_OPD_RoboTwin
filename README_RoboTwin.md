@@ -51,15 +51,17 @@ bash examples/sft/run_robotwin_pi05.sh --micro-batch 1 --cache-batch 2
 | `AIM_CHECKPOINT` | [AUTMOEN999/AIM](https://huggingface.co/AUTMOEN999/AIM) 的 `uni-checkpoints/checkpoint_step_4500`，内含 transformer |
 | `WAN22_PRETRAINED_MODEL_PATH` | [Wan 冻结组件](https://huggingface.co/robbyant/lingbot-va-posttrain-robotwin) 的父目录，包含 vae、tokenizer 和 text_encoder |
 
-[数据准备](examples/sft/prepare_robotwin_aim_v.py) 从 HDF5 读取每个有后继动作的时刻 t，用接下来 32 个关节目标作标签，末尾重复最后姿态补齐。两组共享 `inputs/selection.json`、`manifest.json`、逐轨迹 NPZ 和 `norm_stats.json`。[缓存脚本](examples/sft/cache_robotwin_aim_v.py) 和在线测评共用 [AIM 推理](rlinf/models/embodiment/openpi/aim_worker.py)。每次仅输入当前观测和指令，25 步去噪，排除当前帧后，对未来各帧各视角最亮的 1% 像素求均值，再等权平均得到 [0,1] 的空间图强度 V。按轨迹编号和帧号校验缓存。更换数据、预处理、AIM 权重或去噪参数时要使用新的运行目录。
+[数据准备](examples/sft/prepare_robotwin_aim_v.py) 从 HDF5 读取每个有后继动作的时刻 t，用接下来 32 个关节目标作标签，末尾重复最后姿态补齐。两组共享 `inputs/selection.json`、`manifest.json`、逐轨迹 NPZ 和 `norm_stats.json`。[缓存脚本](examples/sft/cache_robotwin_aim_v.py) 和在线测评共用 [AIM 推理](rlinf/models/embodiment/openpi/aim_worker.py)。每次仅输入当前观测和指令，25 步去噪后取 AIM 的 mask 分支输出，跳过 VAE 解码。固定的 RoboTwin 配置生成两个 latent 时间片，去掉当前片后，保留一个未来片。每个观测对应的 V 形状为 `[48, 1, 24, 20]`（通道、时间、高、宽），上方左右为双腕，下方为主相机。每个未来片编码多个视频帧，和 32 步动作块没有逐帧对应关系。
 
-[V 适配器](rlinf/models/embodiment/openpi/aim_value.py) 沿用 Cosmos 的单标量编码，把 `[V, 1−V, logit(V)]` 编成一个 token，经可学习门控加到有效的视觉和文本前缀。单个键的注意力权重恒为 1，因此合并了值投影和输出投影。V=0 仍是有效输入。两种测评都使用 [Pi0.5 推理入口](rlinf/models/embodiment/openpi/openpi_action_model.py)。
+[V 适配器](rlinf/models/embodiment/openpi/aim_value.py) 将每个 2×2 空间块投影为一个 256 维 token，加入可学习位置编码，共 120 个 token。π₀.₅ 的视觉和语言前缀作为查询，V token 提供键和值。四头交叉注意力的输出通过零初始化的可学习门控加回有效前缀。两种测评都使用 [Pi0.5 推理入口](rlinf/models/embodiment/openpi/openpi_action_model.py)。
+
+**从旧版升级** 可沿用原 RUN_ROOT 中的普通组、专家数据和评测协议。队列将新版带 V 实验放在 `aim_latent_v1/`，自动重新缓存并从基座训练。旧标量缓存、带 V 检查点和测评结果均不兼容。缓存位于 `aim_latent_v1/cache/`，按轨迹存储 FP16 NPY，校验轨迹编号和帧号，按需内存映射读取。每个观测约 45 KiB，50 万个观测约 21.5 GiB。更换数据、预处理、AIM 权重或去噪参数时要使用新的运行目录。
 
 ## Agent 运行和故障恢复
 
 - **启动前** 记录代码提交、GPU 型号与分配、驱动、CUDA、Python 和依赖版本。确认只使用获分配的 GPU，Ray 看到的卡数与分配一致。运行 `python -m pytest -q tests/unit_tests/test_robotwin_aim_v.py`。检查基座参数映射、三相机顺序、动作范围、首批 loss 有限、首个检查点可严格加载。用独立目录做短程冒烟测试，正式结果只计完整协议。
 - **部署差异** 可自行修复 Python 包、GPU 架构、Torch/CUDA、NumPy ABI、Vulkan ICD、SAPIEN、MPLib 和资产路径。AIM 和 OpenPI 分开安装。新架构不支持默认 Torch 时，在兼容的独立环境验证后导出对应 Python 路径。确认每个渲染进程和策略落在其分配的同一张物理卡。
-- **训练中断** 检查 `pi05_baseline/checkpoints/` 和 `pi05_aim_v/checkpoints/`。队列检查完整权重、DCP 元数据、data.pt、rng.pt，从连续的最后完整步恢复。保留原始分片。部分写入或文件损坏时先隔离和核查，避免复用受影响的缓存或测评。遇到 OOM，优先降低 micro-batch、数据加载并发或 AIM cache batch，保持全局 batch 和正式实验条件。恢复训练时沿用原卡数与 micro-batch。
+- **训练中断** 检查 `pi05_baseline/checkpoints/` 和 `aim_latent_v1/pi05_aim_v/checkpoints/`。队列检查完整权重、DCP 元数据、data.pt、rng.pt，从连续的最后完整步恢复。保留原始分片。部分写入或文件损坏时先隔离和核查，避免复用受影响的缓存或测评。遇到 OOM，优先降低 micro-batch、数据加载并发或 AIM cache batch，保持全局 batch 和正式实验条件。恢复训练时沿用原卡数与 micro-batch。
 - **运行监控** 检查作业状态、最新 step、日志时间、磁盘和显存。下载失败时续传并校验压缩包。检查点之间出现缺口时先找回缺失文件。若 AIM 无响应、返回非有限值或帧错位，修复后续跑。禁止静默填零或把失败的在线推理记为 masked 结果。
 - **仿真故障** [全任务评测器](evaluations/robotwin/eval_pi05_easy.py) 按任务分卡，逐回合原子保存。所有组共享 `protocol.json` 的请求种子 `101 + 100 × i`，i 为 0 到 49，使用 seen 指令。检查仿真重置日志，记录不稳定场景触发的实际换种；如发生替换，核对三组实际场景配对后再汇总。个别任务异常时保留日志、修复并重跑缺失项。仿真崩溃、超时或缺失回合不能按失败计分。逐项记录修复，涉及实验定义的修改先取得负责人确认。
 
@@ -68,9 +70,9 @@ bash examples/sft/run_robotwin_pi05.sh --micro-batch 1 --cache-batch 2
 | 检查点来源 | 结果表 | 检查点数 | easy 回合数 |
 | --- | --- | ---: | ---: |
 | 普通 SFT | `easy/baseline.csv` | 10 | 25,000 |
-| 带 V SFT，实时 AIM | `easy/online.csv` | 10 | 25,000 |
-| 同一批带 V 权重，仅 VLA | `easy/masked.csv` | 复用 10 | 25,000 |
+| 带 V SFT，实时 AIM | `aim_latent_v1/easy/online.csv` | 10 | 25,000 |
+| 同一批带 V 权重，仅 VLA | `aim_latent_v1/easy/masked.csv` | 复用 10 | 25,000 |
 
-共 20 个独立检查点、30 次全套评测、75,000 个有效回合。每份 CSV 应有 10 行，包含 step、mean_success 和 50 个任务的成功率，范围为 0 到 1。逐回合结果在 `easy/<mode>/global_step_<step>/<task>.json`，每个文件应有 50 个不同种子及布尔结果。队列只在所有任务填齐后写该步的汇总。
+共 20 个独立检查点、30 次全套评测、75,000 个有效回合。每份 CSV 应有 10 行，包含 step、mean_success 和 50 个任务的成功率，范围为 0 到 1。逐回合结果在各组 CSV 所属实验目录下的 `easy/<mode>/global_step_<step>/<task>.json`，每个文件应有 50 个不同种子及布尔结果。队列只在所有任务填齐后写该步的汇总。
 
 普通组完成即交付第一张表。最终提供三张表、三个模式各自最佳步与末步、同一步 online−masked 和 masked−baseline 的成功率差（百分点）、运行目录、配置版本、异常和修复记录。只在目标机器保留模型、专家数据、缓存、日志和实验结果。

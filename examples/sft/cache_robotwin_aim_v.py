@@ -13,7 +13,7 @@
 # limitations under the License.
 
 
-"""Cache AIM scores for prepared RoboTwin episodes using the online provider."""
+"""Cache AIM mask latents for prepared RoboTwin episodes using the online provider."""
 
 import argparse
 import hashlib
@@ -25,7 +25,12 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from rlinf.data.datasets.robotwin_aim import CAMERAS, decode_camera, read_values
+from rlinf.data.datasets.robotwin_aim import (
+    CACHE_DTYPE,
+    CAMERAS,
+    decode_camera,
+    read_values,
+)
 from rlinf.models.embodiment.openpi.aim_client import AimClient
 
 
@@ -34,7 +39,7 @@ def cache_episode(
 ) -> None:
     """Publish a complete episode atomically, checking alignment on resume."""
     name = f"{episode:05d}.npz"
-    target = output / name
+    target = output / f"{episode:05d}.npy"
     with np.load(inputs / name, allow_pickle=False) as data:
         frames = data["frame_index"]
         if target.exists():
@@ -43,7 +48,9 @@ def cache_episode(
         head, left, right = (data[key] for key in CAMERAS)
         prompt = data["prompt"].item()
 
-    scores = []
+    records = np.empty(len(frames), dtype=CACHE_DTYPE)
+    records["episode"] = episode
+    records["frame"] = frames
     for start in range(0, len(frames), batch_size):
         chunk = slice(start, start + batch_size)
         seeds = [
@@ -64,16 +71,11 @@ def cache_episode(
             "wrist_images": np.stack((wrist, other_wrist), axis=1),
             "task_descriptions": [prompt] * len(seeds),
         }
-        scores.append(client.predict(obs, np.asarray(seeds)).numpy())
+        records["latent"][chunk] = client.predict(obs, np.asarray(seeds)).numpy()
 
     with tempfile.TemporaryDirectory(dir=output) as tmp:
-        partial = Path(tmp) / name
-        np.savez(
-            partial,
-            episode_index=episode,
-            frame_index=frames,
-            value=np.concatenate(scores),
-        )
+        partial = Path(tmp) / target.name
+        np.save(partial, records, allow_pickle=False)
         read_values(partial, episode, frames)
         partial.replace(target)
 
