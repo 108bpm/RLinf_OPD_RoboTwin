@@ -1,0 +1,23 @@
+seed: 11
+student: P12
+teachers:
+  A: V12M
+  B: P6
+  C: V12O
+  D: P3
+  E: V9M
+  F: V12M
+  G: null
+  H: P12
+training:
+  steps: 60
+  save_every: 10
+  lr: 0.000002
+  chunks_per_task: 20
+  action_chunk: 32
+evaluation:
+  config: demo_clean
+  tasks: 50
+  episodes_per_task: 50
+  first_seed: 105000
+  primary_step: 20

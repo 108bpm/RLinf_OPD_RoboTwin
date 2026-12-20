@@ -764,6 +764,7 @@ class OpenPi0ForRLActionPrediction(PI0Pytorch, BasePolicy):
             chains,
             denoise_inds,
             compute_values,
+            aim_value=kwargs.get("aim_value"),
         )
         log_probs = log_probs[
             :, :, : self.config.action_chunk, : self.config.action_env_dim
@@ -1307,11 +1308,13 @@ class OpenPi0ForRLActionPrediction(PI0Pytorch, BasePolicy):
         chains,
         denoise_inds,
         compute_values=False,
+        *,
+        aim_value=None,
     ):
         bsize = state.shape[0]
         batch_indices = torch.arange(bsize)
         prefix_output, prefix_pad_masks, past_key_values = self._build_prefix_cache(
-            images, img_masks, lang_tokens, lang_masks
+            images, img_masks, lang_tokens, lang_masks, aim_value=aim_value
         )
         chains_log_probs = []
         chains_values = []
